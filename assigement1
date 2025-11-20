@@ -1,0 +1,271 @@
+
+#!/usr/bin/env python3
+"""
+simplified_futures_bot.py
+
+A minimal, reusable Binance Futures (USDT-M) testnet trading bot using python-binance.
+Supports MARKET, LIMIT and STOP-LIMIT (stop + limit) orders (Stop-Limit shown as bonus).
+Logs requests/responses/errors and accepts validated CLI input.
+
+Usage examples:
+  # market buy 0.001 BTCUSDT
+  python simplified_futures_bot.py --symbol BTCUSDT --side BUY --type MARKET --quantity 0.001
+
+  # limit sell at price 30000
+  python simplified_futures_bot.py --symbol BTCUSDT --side SELL --type LIMIT --quantity 0.001 --price 30000
+
+  # stop-limit sell (stopPrice triggers placing a limit sell order)
+  python simplified_futures_bot.py --symbol BTCUSDT --side SELL --type STOP_LIMIT --quantity 0.001 --price 29900 --stopPrice 29950
+
+NOTE:
+- Provide API_KEY and API_SECRET as environment variables or pass them in the CLI.
+- This script uses python-binance's client with testnet=True so it hits Futures test/demo endpoints.
+"""
+
+import os
+import sys
+import argparse
+import logging
+import time
+import json
+from decimal import Decimal, InvalidOperation
+
+from binance import Client, ThreadedWebsocketManager
+from binance.exceptions import BinanceAPIException, BinanceRequestException
+
+# ------- Configuration -------
+DEFAULT_LOGFILE = "futures_bot.log"
+# -----------------------------
+
+# Setup logging
+logger = logging.getLogger("SimplifiedFuturesBot")
+logger.setLevel(logging.DEBUG)
+formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+fh = logging.FileHandler(DEFAULT_LOGFILE)
+fh.setLevel(logging.DEBUG)
+fh.setFormatter(formatter)
+logger.addHandler(fh)
+
+ch = logging.StreamHandler(sys.stdout)
+ch.setLevel(logging.INFO)
+ch.setFormatter(formatter)
+logger.addHandler(ch)
+
+
+class BasicBot:
+    """
+    Basic Binance Futures bot wrapper.
+    Uses python-binance Client with testnet=True (which directs calls to test/demo endpoints).
+    """
+
+    def __init__(self, api_key: str, api_secret: str, testnet: bool = True, requests_params: dict = None):
+        if not api_key or not api_secret:
+            raise ValueError("API key and secret must be provided")
+        self.testnet = testnet
+        # Create client; python-binance supports testnet=True to use test endpoints.
+        self.client = Client(api_key, api_secret, testnet=testnet, requests_params=requests_params or {})
+        logger.info("Initialized Binance Client (testnet=%s)", testnet)
+
+    # ---------- Utility ----------
+    def _log_response(self, label: str, resp):
+        try:
+            logger.debug("%s: %s", label, json.dumps(resp, default=str))
+        except Exception:
+            logger.debug("%s (raw): %s", label, str(resp))
+
+    def _safe_decimal(self, value):
+        try:
+            return Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError(f"Invalid numeric value: {value}")
+
+    # ---------- Market data ----------
+    def get_symbol_info(self, symbol: str):
+        """Return exchange symbol metadata (helps with validation/precision)."""
+        try:
+            info = self.client.futures_exchange_info()
+            # find symbol
+            for s in info.get("symbols", []):
+                if s["symbol"] == symbol:
+                    self._log_response("exchange_info_symbol", s)
+                    return s
+            raise ValueError(f"Symbol {symbol} not found on futures exchange.")
+        except (BinanceAPIException, BinanceRequestException) as e:
+            logger.exception("Error fetching exchange info: %s", e)
+            raise
+
+    # ---------- Orders ----------
+    def place_market_order(self, symbol: str, side: str, quantity: float, reduce_only: bool = False, **kwargs):
+        """Place a MARKET order on USDT-M futures."""
+        side = side.upper()
+        params = {
+            "symbol": symbol,
+            "side": side,
+            "type": "MARKET",
+            "quantity": float(quantity),
+            "reduceOnly": reduce_only,
+        }
+        params.update(kwargs)
+        try:
+            logger.info("Placing MARKET order: %s", params)
+            resp = self.client.futures_create_order(**params)
+            self._log_response("market_order_response", resp)
+            return resp
+        except (BinanceAPIException, BinanceRequestException) as e:
+            logger.exception("Market order failed: %s", e)
+            raise
+
+    def place_limit_order(self, symbol: str, side: str, quantity: float, price: float, timeInForce: str = "GTC", reduce_only: bool = False, **kwargs):
+        """Place a LIMIT order on USDT-M futures."""
+        side = side.upper()
+        params = {
+            "symbol": symbol,
+            "side": side,
+            "type": "LIMIT",
+            "timeInForce": timeInForce,
+            "quantity": float(quantity),
+            "price": str(price),
+            "reduceOnly": reduce_only,
+        }
+        params.update(kwargs)
+        try:
+            logger.info("Placing LIMIT order: %s", params)
+            resp = self.client.futures_create_order(**params)
+            self._log_response("limit_order_response", resp)
+            return resp
+        except (BinanceAPIException, BinanceRequestException) as e:
+            logger.exception("Limit order failed: %s", e)
+            raise
+
+    def place_stop_limit_order(self, symbol: str, side: str, quantity: float, price: float, stopPrice: float, timeInForce: str = "GTC", reduce_only: bool = False, **kwargs):
+        """
+        Place a Stop-Limit order on USDT-M futures.
+        Note: In futures API you can place STOP and STOP_MARKET/TAKE_PROFIT etc.
+        This example uses STOP (trigger) with LIMIT as order type (STOP with type=LIMIT).
+        """
+        side = side.upper()
+        params = {
+            "symbol": symbol,
+            "side": side,
+            "type": "STOP",
+            "quantity": float(quantity),
+            "price": str(price),
+            "stopPrice": str(stopPrice),
+            "timeInForce": timeInForce,
+            "reduceOnly": reduce_only,
+        }
+        params.update(kwargs)
+        try:
+            logger.info("Placing STOP (stop-limit) order: %s", params)
+            resp = self.client.futures_create_order(**params)
+            self._log_response("stop_limit_response", resp)
+            return resp
+        except (BinanceAPIException, BinanceRequestException) as e:
+            logger.exception("Stop-Limit order failed: %s", e)
+            raise
+
+    # ---------- High-level API ----------
+    def place_order(self, order_type: str, symbol: str, side: str, quantity: float, price: float = None, stopPrice: float = None, **kwargs):
+        """
+        General order router.
+        order_type: MARKET | LIMIT | STOP_LIMIT
+        """
+        order_type = order_type.upper()
+        if order_type == "MARKET":
+            return self.place_market_order(symbol=symbol, side=side, quantity=quantity, **kwargs)
+        elif order_type == "LIMIT":
+            if price is None:
+                raise ValueError("LIMIT order requires --price")
+            return self.place_limit_order(symbol=symbol, side=side, quantity=quantity, price=price, **kwargs)
+        elif order_type == "STOP_LIMIT" or order_type == "STOP-LIMIT" or order_type == "STOP":
+            if price is None or stopPrice is None:
+                raise ValueError("STOP-LIMIT order requires --price and --stopPrice")
+            return self.place_stop_limit_order(symbol=symbol, side=side, quantity=quantity, price=price, stopPrice=stopPrice, **kwargs)
+        else:
+            raise ValueError(f"Unknown order type: {order_type}")
+
+    # Optional: query order status
+    def get_order_status(self, symbol: str, orderId=None, origClientOrderId=None):
+        try:
+            resp = self.client.futures_get_order(symbol=symbol, orderId=orderId, origClientOrderId=origClientOrderId)
+            self._log_response("order_status", resp)
+            return resp
+        except (BinanceAPIException, BinanceRequestException) as e:
+            logger.exception("Error fetching order status: %s", e)
+            raise
+
+
+# ---------- CLI / Input Validation ----------
+def parse_args():
+    p = argparse.ArgumentParser(description="Simplified Binance Futures Testnet Bot (USDT-M)")
+    p.add_argument("--api-key", required=False, help="Binance API key (or set BINANCE_API_KEY env var)")
+    p.add_argument("--api-secret", required=False, help="Binance API secret (or set BINANCE_API_SECRET env var)")
+    p.add_argument("--symbol", required=True, help="Trading symbol, e.g. BTCUSDT")
+    p.add_argument("--side", required=True, choices=["BUY", "SELL", "buy", "sell"], help="Order side")
+    p.add_argument("--type", required=True, choices=["MARKET", "LIMIT", "STOP_LIMIT", "STOP-LIMIT", "stop_limit", "limit", "market"], help="Order type")
+    p.add_argument("--quantity", required=True, help="Quantity to buy/sell (in contract size / base asset)")
+    p.add_argument("--price", required=False, help="Limit price (required for LIMIT and STOP_LIMIT)")
+    p.add_argument("--stopPrice", required=False, help="Stop trigger price (required for STOP_LIMIT)")
+    p.add_argument("--testnet", action="store_true", help="Use futures testnet (recommended)")
+    p.add_argument("--reduceOnly", action="store_true", help="Set reduceOnly flag (useful for closing positions)")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    api_key = args.api_key or os.getenv("BINANCE_API_KEY")
+    api_secret = args.api_secret or os.getenv("BINANCE_API_SECRET")
+
+    if not api_key or not api_secret:
+        logger.error("API key / secret missing. Provide via CLI or environment variables BINANCE_API_KEY and BINANCE_API_SECRET.")
+        sys.exit(1)
+
+    # Basic numeric validation
+    try:
+        qty = float(args.quantity)
+        if qty <= 0:
+            raise ValueError("quantity must be > 0")
+    except Exception as e:
+        logger.error("Invalid quantity: %s", e)
+        sys.exit(1)
+
+    price = None
+    stop_price = None
+    try:
+        if args.price:
+            price = float(args.price)
+            if price <= 0:
+                raise ValueError("price must be > 0")
+        if args.stopPrice:
+            stop_price = float(args.stopPrice)
+            if stop_price <= 0:
+                raise ValueError("stopPrice must be > 0")
+    except Exception as e:
+        logger.error("Invalid numeric input: %s", e)
+        sys.exit(1)
+
+    bot = BasicBot(api_key=api_key, api_secret=api_secret, testnet=args.testnet)
+
+    # Basic symbol check (helps avoid trivial user input mistakes)
+    try:
+        _ = bot.get_symbol_info(args.symbol)
+    except Exception as e:
+        logger.error("Symbol validation failed: %s", e)
+        # proceed if you'd like, or exit. We'll exit to be safe.
+        sys.exit(1)
+
+    try:
+        resp = bot.place_order(order_type=args.type, symbol=args.symbol, side=args.side, quantity=qty, price=price, stopPrice=stop_price, reduce_only=args.reduceOnly)
+        logger.info("Order placed. Order response (key fields):")
+        # print relevant fields
+        useful = {k: resp.get(k) for k in ("orderId", "symbol", "status", "price", "avgPrice", "origQty", "executedQty", "type", "side")}
+        print(json.dumps(useful, indent=2, default=str))
+    except Exception as e:
+        logger.error("Failed to place order: %s", e)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
